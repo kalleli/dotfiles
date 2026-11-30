@@ -13,6 +13,10 @@ LAZYVIM_CONFIG_DIR="${LAZYVIM_CONFIG_DIR:-$HOME/.config/nvim}"
 LAZYVIM_STARTER_REPO="${LAZYVIM_STARTER_REPO:-https://github.com/LazyVim/starter.git}"
 LAZYVIM_NEOVIM_MIN_VERSION="${LAZYVIM_NEOVIM_MIN_VERSION:-0.11.2}"
 TREE_SITTER_CLI_MIN_VERSION="${TREE_SITTER_CLI_MIN_VERSION:-0.26.1}"
+# INSTALL_MODE: system (Homebrew on macOS, apt + sudo on Debian/Ubuntu),
+# user (no sudo: release binaries into ~/.local), or auto (system when it can
+# work for this account, otherwise user).
+INSTALL_MODE="${INSTALL_MODE:-auto}"
 SHELL_RC_MODE="${SHELL_RC_MODE:-managed}"
 ZSHRC_PATH="${ZSHRC_PATH:-$HOME/.zshrc}"
 BASHRC_PATH="${BASHRC_PATH:-$HOME/.bashrc}"
@@ -114,6 +118,10 @@ nvim_meets_min_version() {
 
 ensure_local_bin() {
   mkdir -p "$HOME/.local/bin"
+  case ":$PATH:" in
+  *":$HOME/.local/bin:"*) ;;
+  *) export PATH="$HOME/.local/bin:$PATH" ;;
+  esac
 }
 
 sudo_if_needed() {
@@ -180,6 +188,181 @@ os_id() {
 
 os_version_id() {
   os_release_field VERSION_ID
+}
+
+release_os() {
+  case "$(uname -s)" in
+  Darwin) printf 'darwin\n' ;;
+  Linux) printf 'linux\n' ;;
+  *) return 1 ;;
+  esac
+}
+
+release_arch() {
+  case "$(uname -m)" in
+  x86_64 | amd64) printf 'x86_64\n' ;;
+  arm64 | aarch64) printf 'arm64\n' ;;
+  *) return 1 ;;
+  esac
+}
+
+# Target triple used by Rust projects' release assets (ripgrep, fd, ...).
+# On Linux, the statically linked musl builds run on any distro.
+rust_target() {
+  local arch
+  arch="$(release_arch)" || return 1
+  [[ "$arch" == "arm64" ]] && arch="aarch64"
+
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    printf '%s-apple-darwin\n' "$arch"
+  else
+    printf '%s-unknown-linux-musl\n' "$arch"
+  fi
+}
+
+go_arch() {
+  case "$(release_arch)" in
+  x86_64) printf 'amd64\n' ;;
+  arm64) printf 'arm64\n' ;;
+  *) return 1 ;;
+  esac
+}
+
+# Latest release tag of a GitHub repo, read from the releases/latest redirect
+# (no API token or rate limit involved).
+github_latest_tag() {
+  local repo="$1" url
+  url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${repo}/releases/latest")" || return 1
+  [[ "$url" == */releases/tag/* ]] || return 1
+  printf '%s\n' "${url##*/}"
+}
+
+# Download a release asset (.tar.gz, .zip, or a gzipped binary) and install
+# the executable named <bin> from it into ~/.local/bin.
+install_release_binary() (
+  url="$1"
+  bin="$2"
+  tmp_dir="$(mktemp -d)" || exit 1
+  trap 'rm -rf "$tmp_dir"' EXIT
+  archive="$tmp_dir/${url##*/}"
+
+  log "Installing $bin to $HOME/.local/bin from $url"
+  curl -fsSL "$url" -o "$archive" || exit 1
+  mkdir "$tmp_dir/out" || exit 1
+  case "$archive" in
+  *.tar.gz) tar -xzf "$archive" -C "$tmp_dir/out" || exit 1 ;;
+  *.zip) unzip -q "$archive" -d "$tmp_dir/out" || exit 1 ;;
+  *.gz) gunzip -c "$archive" >"$tmp_dir/out/$bin" || exit 1 ;;
+  *) exit 1 ;;
+  esac
+
+  found="$(find "$tmp_dir/out" -type f -name "$bin" | head -n 1)"
+  [[ -n "$found" ]] || exit 1
+  install -m 0755 "$found" "$HOME/.local/bin/$bin"
+)
+
+# ensure_user_tool <bin> <owner/repo> <asset>
+# Installs <bin> from the repo's latest GitHub release unless it is already on
+# PATH.  In <asset>, {tag} expands to the release tag and {v} to the tag
+# without its leading "v"; assets without either use the latest/download URL.
+ensure_user_tool() {
+  local bin="$1" repo="$2" asset="$3" tag url
+
+  if command -v "$bin" >/dev/null 2>&1; then
+    return
+  fi
+
+  if [[ "$asset" == *"{tag}"* || "$asset" == *"{v}"* ]]; then
+    if ! tag="$(github_latest_tag "$repo")"; then
+      warn "Could not determine the latest $repo release; skipping $bin"
+      return
+    fi
+    asset="${asset//"{tag}"/$tag}"
+    asset="${asset//"{v}"/${tag#v}}"
+    url="https://github.com/${repo}/releases/download/${tag}/${asset}"
+  else
+    url="https://github.com/${repo}/releases/latest/download/${asset}"
+  fi
+
+  install_release_binary "$url" "$bin" || warn "Could not install $bin from $url; install it manually"
+}
+
+ensure_tree_sitter_cli_release() {
+  if tree_sitter_cli_meets_min_version; then
+    return
+  fi
+
+  local os arch
+  case "$(uname -s)" in
+  Darwin) os="macos" ;;
+  *) os="linux" ;;
+  esac
+  case "$(release_arch)" in
+  x86_64) arch="x64" ;;
+  arm64) arch="arm64" ;;
+  esac
+
+  install_release_binary "https://github.com/tree-sitter/tree-sitter/releases/latest/download/tree-sitter-${os}-${arch}.gz" tree-sitter \
+    || warn "Could not install tree-sitter-cli >= $TREE_SITTER_CLI_MIN_VERSION; install it manually for full LazyVim treesitter support"
+}
+
+user_in_group() {
+  local group
+  for group in "$@"; do
+    if id -Gn 2>/dev/null | tr ' ' '\n' | grep -Fxq "$group"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Homebrew is usable when this account can write to its install prefix.  On a
+# shared Mac the prefix often belongs to another user.
+brew_writable() {
+  command -v brew >/dev/null 2>&1 || return 1
+
+  local prefix cellar
+  prefix="$(brew --prefix 2>/dev/null)" || return 1
+  cellar="$prefix/Cellar"
+  [[ -d "$cellar" ]] || cellar="$prefix"
+  [[ -w "$cellar" ]] || return 1
+  [[ ! -d "$prefix/var/homebrew/locks" || -w "$prefix/var/homebrew/locks" ]]
+}
+
+resolve_install_mode() {
+  case "$INSTALL_MODE" in
+  system | user) ;;
+  auto)
+    case "$(uname -s)" in
+    Darwin)
+      refresh_brew_path
+      if brew_writable; then
+        INSTALL_MODE="system"
+      elif ! command -v brew >/dev/null 2>&1 && user_in_group admin; then
+        # No Homebrew yet, and this admin account can install it.
+        INSTALL_MODE="system"
+      else
+        INSTALL_MODE="user"
+      fi
+      ;;
+    Linux)
+      if is_debian_like && { [[ "${EUID:-$(id -u)}" -eq 0 ]] || sudo -n true 2>/dev/null || user_in_group sudo admin wheel; }; then
+        INSTALL_MODE="system"
+      else
+        INSTALL_MODE="user"
+      fi
+      ;;
+    *)
+      fail "Unsupported OS: $(uname -s). This script supports macOS and Linux."
+      ;;
+    esac
+    ;;
+  *)
+    fail "Unsupported INSTALL_MODE: $INSTALL_MODE (expected 'auto', 'system' or 'user')"
+    ;;
+  esac
+
+  log "Install mode: $INSTALL_MODE"
 }
 
 refresh_brew_path() {
@@ -294,7 +477,6 @@ ensure_c_compiler_macos() {
 install_macos_dependencies() {
   ensure_homebrew
   cleanup_deprecated_brew_taps
-  ensure_brew_tap jandedobbeleer/oh-my-posh
 
   ensure_brew_formula git
   ensure_brew_formula curl
@@ -306,11 +488,9 @@ install_macos_dependencies() {
   ensure_brew_formula tree-sitter
   ensure_brew_formula ripgrep
   ensure_brew_formula fd
-  ensure_brew_formula jandedobbeleer/oh-my-posh/oh-my-posh oh-my-posh
+  ensure_brew_formula starship
   ensure_brew_cask font-jetbrains-mono
   ensure_brew_cask font-jetbrains-mono-nerd-font
-  ensure_brew_cask ghostty
-  ensure_brew_cask cmux
 
   if ! nvim_meets_min_version; then
     fail "LazyVim requires Neovim >= $LAZYVIM_NEOVIM_MIN_VERSION, but found $(current_nvim_version || echo "none")"
@@ -320,35 +500,17 @@ install_macos_dependencies() {
   configure_macos_terminal_font
 }
 
-linux_arch() {
-  case "$(uname -m)" in
-  x86_64 | amd64)
-    printf 'amd64\n'
-    ;;
-  arm64 | aarch64)
-    printf 'arm64\n'
-    ;;
-  *)
-    return 1
-    ;;
-  esac
-}
-
-ensure_oh_my_posh_linux() {
-  if command -v oh-my-posh >/dev/null 2>&1; then
+ensure_starship_linux() {
+  if command -v starship >/dev/null 2>&1; then
     return
   fi
 
-  local arch
-  arch="$(linux_arch)" || fail "Unsupported CPU architecture for oh-my-posh: $(uname -m)"
+  if apt-cache show starship >/dev/null 2>&1; then
+    install_apt_missing_packages starship
+    return
+  fi
 
-  local tmp_file
-  tmp_file="$(mktemp)"
-
-  log "Installing oh-my-posh to $HOME/.local/bin/oh-my-posh"
-  curl -fsSL "https://github.com/JanDeDobbeleer/oh-my-posh/releases/latest/download/posh-linux-${arch}" -o "$tmp_file"
-  install -m 0755 "$tmp_file" "$HOME/.local/bin/oh-my-posh"
-  rm -f "$tmp_file"
+  ensure_user_tool starship starship/starship "starship-$(rust_target).tar.gz"
 }
 
 ensure_zoxide_linux() {
@@ -361,11 +523,10 @@ ensure_zoxide_linux() {
     return
   fi
 
-  log "Installing zoxide to $HOME/.local/bin via upstream installer"
-  curl -fsSL https://raw.githubusercontent.com/ajeetdsouza/zoxide/main/install.sh | bash -s -- --bin-dir "$HOME/.local/bin"
+  ensure_user_tool zoxide ajeetdsouza/zoxide "zoxide-{v}-$(rust_target).tar.gz"
 }
 
-neovim_linux_arch() {
+neovim_release_arch() {
   case "$(uname -m)" in
   x86_64 | amd64)
     printf 'x86_64\n'
@@ -379,18 +540,22 @@ neovim_linux_arch() {
   esac
 }
 
-install_neovim_linux_release() {
-  local arch
-  arch="$(neovim_linux_arch)" || fail "Unsupported CPU architecture for Neovim release install: $(uname -m)"
+install_neovim_release() {
+  local os arch
+  case "$(uname -s)" in
+  Darwin) os="macos" ;;
+  *) os="linux" ;;
+  esac
+  arch="$(neovim_release_arch)" || fail "Unsupported CPU architecture for Neovim release install: $(uname -m)"
 
   local tmp_dir archive_file unpacked_dir target_dir
   tmp_dir="$(mktemp -d)"
-  archive_file="${tmp_dir}/nvim-linux-${arch}.tar.gz"
-  unpacked_dir="${tmp_dir}/nvim-linux-${arch}"
+  archive_file="${tmp_dir}/nvim-${os}-${arch}.tar.gz"
+  unpacked_dir="${tmp_dir}/nvim-${os}-${arch}"
   target_dir="$HOME/.local/opt/nvim"
 
   log "Installing Neovim from upstream release into $target_dir"
-  curl -fsSL "https://github.com/neovim/neovim/releases/latest/download/nvim-linux-${arch}.tar.gz" -o "$archive_file"
+  curl -fsSL "https://github.com/neovim/neovim/releases/latest/download/nvim-${os}-${arch}.tar.gz" -o "$archive_file"
   tar -xzf "$archive_file" -C "$tmp_dir"
   [[ -d "$unpacked_dir" ]] || fail "Failed to unpack Neovim release archive for ${arch}"
 
@@ -415,7 +580,7 @@ ensure_neovim_linux() {
   fi
 
   need_cmd tar
-  install_neovim_linux_release
+  install_neovim_release
 
   if ! nvim_meets_min_version; then
     fail "LazyVim requires Neovim >= $LAZYVIM_NEOVIM_MIN_VERSION, but found $(current_nvim_version || echo "none")"
@@ -449,30 +614,7 @@ ensure_lazygit_linux() {
     warn "Debian $version_id should provide lazygit via apt, but no apt package was found"
   fi
 
-  local lazygit_version lazygit_arch tmp_dir archive_file
-  lazygit_version="$(curl -fsSL "https://api.github.com/repos/jesseduffield/lazygit/releases/latest" | grep -Po '"tag_name": *"v\K[^"]*')"
-  [[ -n "$lazygit_version" ]] || fail "Could not determine latest lazygit release version"
-
-  case "$(uname -m)" in
-    x86_64|amd64)
-      lazygit_arch="x86_64"
-      ;;
-    aarch64|arm64)
-      lazygit_arch="arm64"
-      ;;
-    *)
-      fail "Unsupported CPU architecture for lazygit release install: $(uname -m)"
-      ;;
-  esac
-
-  tmp_dir="$(mktemp -d)"
-  archive_file="${tmp_dir}/lazygit.tar.gz"
-
-  log "Installing lazygit ${lazygit_version} from upstream release"
-  curl -fsSL "https://github.com/jesseduffield/lazygit/releases/download/v${lazygit_version}/lazygit_${lazygit_version}_Linux_${lazygit_arch}.tar.gz" -o "$archive_file"
-  tar -xzf "$archive_file" -C "$tmp_dir" lazygit
-  sudo_if_needed install -m 0755 "${tmp_dir}/lazygit" /usr/local/bin/lazygit
-  rm -rf "$tmp_dir"
+  ensure_user_tool lazygit jesseduffield/lazygit "lazygit_{v}_linux_$(release_arch).tar.gz"
 }
 
 ensure_tree_sitter_cli_linux() {
@@ -498,24 +640,7 @@ ensure_tree_sitter_cli_linux() {
     fi
   fi
 
-  if ! command -v npm >/dev/null 2>&1; then
-    if apt-cache show npm >/dev/null 2>&1; then
-      install_apt_missing_packages npm
-    fi
-  fi
-
-  if command -v npm >/dev/null 2>&1; then
-    log "Installing tree-sitter-cli >= $TREE_SITTER_CLI_MIN_VERSION via npm into $HOME/.local"
-    if npm install -g --prefix "$HOME/.local" tree-sitter-cli >/dev/null; then
-      if "$HOME/.local/bin/tree-sitter" --version >/dev/null 2>&1; then
-        log "Installed tree-sitter-cli to $HOME/.local/bin/tree-sitter"
-        return
-      fi
-    fi
-    warn "npm install for tree-sitter-cli failed"
-  fi
-
-  warn "Could not install tree-sitter-cli >= $TREE_SITTER_CLI_MIN_VERSION automatically; install it manually for full LazyVim treesitter support"
+  ensure_tree_sitter_cli_release
 }
 
 ensure_fd_linux() {
@@ -537,41 +662,6 @@ ensure_fd_linux() {
 
   ln -sfn "$(command -v fdfind)" "$fd_target"
   log "Linked fd to fdfind at $fd_target"
-}
-
-install_ghostty_linux_release() {
-  local tmp_file
-  tmp_file="$(mktemp)"
-
-  log "Installing Ghostty via the Debian/Ubuntu package installer"
-  if ! curl -fsSL "https://raw.githubusercontent.com/mkasberg/ghostty-ubuntu/HEAD/install.sh" -o "$tmp_file"; then
-    rm -f "$tmp_file"
-    return 1
-  fi
-
-  if ! bash "$tmp_file"; then
-    rm -f "$tmp_file"
-    return 1
-  fi
-
-  rm -f "$tmp_file"
-}
-
-ensure_ghostty_linux() {
-  if command -v ghostty >/dev/null 2>&1; then
-    return
-  fi
-
-  if apt-cache show ghostty >/dev/null 2>&1; then
-    install_apt_missing_packages ghostty
-    return
-  fi
-
-  if install_ghostty_linux_release && command -v ghostty >/dev/null 2>&1; then
-    return
-  fi
-
-  warn "Could not install Ghostty automatically on Debian/Ubuntu; continuing without Ghostty"
 }
 
 nerd_font_installed_linux() {
@@ -615,18 +705,89 @@ ensure_nerd_font_linux() {
 
   install_apt_missing_packages unzip
 
-  local user_font_dir tmp_dir archive_file
+  local user_font_dir
   user_font_dir="${XDG_DATA_HOME:-$HOME/.local/share}/fonts/NerdFonts/JetBrainsMono"
+  install_nerd_font_zip "$user_font_dir"
+  refresh_font_cache_linux "$user_font_dir"
+}
+
+install_nerd_font_zip() {
+  local font_dir="$1"
+  local tmp_dir archive_file
   tmp_dir="$(mktemp -d)"
   archive_file="${tmp_dir}/JetBrainsMono.zip"
 
-  log "Installing JetBrains Mono Nerd Font to $user_font_dir"
-  mkdir -p "$user_font_dir"
-  curl -fsSL "https://github.com/ryanoasis/nerd-fonts/releases/latest/download/JetBrainsMono.zip" -o "$archive_file"
-  unzip -o "$archive_file" -d "$user_font_dir" >/dev/null
+  log "Installing JetBrains Mono Nerd Font to $font_dir"
+  mkdir -p "$font_dir"
+  if curl -fsSL "https://github.com/ryanoasis/nerd-fonts/releases/latest/download/JetBrainsMono.zip" -o "$archive_file"; then
+    unzip -o -q "$archive_file" '*.ttf' -d "$font_dir" || warn "Failed to unpack the Nerd Font archive"
+  else
+    warn "Failed to download the JetBrains Mono Nerd Font"
+  fi
   rm -rf "$tmp_dir"
+}
 
-  refresh_font_cache_linux "$user_font_dir"
+ensure_nerd_font_user() {
+  local font_dir
+
+  if ! command -v unzip >/dev/null 2>&1; then
+    warn "unzip not found; skipping JetBrains Mono Nerd Font install"
+    return
+  fi
+
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    font_dir="$HOME/Library/Fonts"
+    if compgen -G "$font_dir/JetBrainsMonoNerdFont*.ttf" >/dev/null 2>&1; then
+      return
+    fi
+    install_nerd_font_zip "$font_dir"
+  else
+    if nerd_font_installed_linux; then
+      return
+    fi
+    font_dir="${XDG_DATA_HOME:-$HOME/.local/share}/fonts/NerdFonts/JetBrainsMono"
+    install_nerd_font_zip "$font_dir"
+    refresh_font_cache_linux "$font_dir"
+  fi
+}
+
+# No sudo, no package manager: release binaries into ~/.local/bin, fonts into
+# the user's font directory.  Works on macOS and any Linux distro.
+install_user_dependencies() {
+  need_cmd curl
+  need_cmd tar
+  need_cmd git
+  release_arch >/dev/null || fail "Unsupported CPU architecture: $(uname -m)"
+
+  log "Installing tools into $HOME/.local without sudo"
+
+  local os target
+  os="$(release_os)"
+  target="$(rust_target)"
+
+  if ! nvim_meets_min_version; then
+    install_neovim_release
+  fi
+  if ! nvim_meets_min_version; then
+    fail "LazyVim requires Neovim >= $LAZYVIM_NEOVIM_MIN_VERSION, but found $(current_nvim_version || echo "none")"
+  fi
+
+  ensure_user_tool fzf junegunn/fzf "fzf-{v}-${os}_$(go_arch).tar.gz"
+  ensure_user_tool rg BurntSushi/ripgrep "ripgrep-{v}-${target}.tar.gz"
+  ensure_user_tool fd sharkdp/fd "fd-{tag}-${target}.tar.gz"
+  ensure_user_tool zoxide ajeetdsouza/zoxide "zoxide-{v}-${target}.tar.gz"
+  ensure_user_tool lazygit jesseduffield/lazygit "lazygit_{v}_${os}_$(release_arch).tar.gz"
+  ensure_user_tool starship starship/starship "starship-${target}.tar.gz"
+  ensure_tree_sitter_cli_release
+  ensure_nerd_font_user
+
+  # These need a package manager or admin rights.
+  command -v zsh >/dev/null 2>&1 || warn "zsh is not installed and needs sudo to install; ask an admin"
+  command -v tmux >/dev/null 2>&1 || warn "tmux is not installed (btw needs it) and has no official prebuilt binaries; ask an admin"
+  command -v cc >/dev/null 2>&1 || warn "No C compiler found; nvim-treesitter needs one to build parsers"
+  if [[ "$os" == "darwin" ]]; then
+    warn "Skipping Terminal/iTerm2 font setup in user mode"
+  fi
 }
 
 configure_gnome_terminal_font() {
@@ -679,9 +840,8 @@ install_debian_dependencies() {
   ensure_tree_sitter_cli_linux
   ensure_fd_linux
   ensure_zoxide_linux
-  ensure_oh_my_posh_linux
+  ensure_starship_linux
   ensure_nerd_font_linux
-  ensure_ghostty_linux
   configure_gnome_terminal_font
 }
 
@@ -691,7 +851,11 @@ ensure_default_shell_zsh() {
   zsh_path="$(command -v zsh || true)"
   [[ -n "$zsh_path" ]] || return
 
-  current_shell="$(getent passwd "$USER" | cut -d: -f7)"
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    current_shell="$(dscl . -read "/Users/$USER" UserShell 2>/dev/null | awk '{ print $2 }' || true)"
+  else
+    current_shell="$(getent passwd "$USER" 2>/dev/null | cut -d: -f7 || true)"
+  fi
   if [[ "$current_shell" == "$zsh_path" ]]; then
     return
   fi
@@ -1103,22 +1267,27 @@ ensure_dotfiles_repo() {
 main() {
   ensure_local_bin
   validate_shell_rc_mode
+  resolve_install_mode
 
-  case "$(uname -s)" in
-  Darwin)
-    install_macos_dependencies
-    ;;
-  Linux)
-    if is_debian_like; then
-      install_debian_dependencies
-    else
-      fail "Unsupported Linux distro. This script supports Debian/Ubuntu."
-    fi
-    ;;
-  *)
-    fail "Unsupported OS: $(uname -s). This script supports macOS and Debian/Ubuntu."
-    ;;
-  esac
+  if [[ "$INSTALL_MODE" == "user" ]]; then
+    install_user_dependencies
+  else
+    case "$(uname -s)" in
+    Darwin)
+      install_macos_dependencies
+      ;;
+    Linux)
+      if is_debian_like; then
+        install_debian_dependencies
+      else
+        fail "INSTALL_MODE=system supports Debian/Ubuntu only; use INSTALL_MODE=user on other distros."
+      fi
+      ;;
+    *)
+      fail "Unsupported OS: $(uname -s). This script supports macOS and Linux."
+      ;;
+    esac
+  fi
 
   ensure_dotfiles_repo
   configure_shell_rc_files

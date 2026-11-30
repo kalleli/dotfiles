@@ -12,8 +12,8 @@
 #   btw remove [-f] [<slug>] Tear down the tmux session, worktree folder, and branch
 #                            (slug defaults to the worktree you're currently in)
 #
-# Deployment config (set these in your machine-local ~/.zshrc, not in the tracked
-# ~/.zshrc.kalle):
+# Deployment config (set these in your machine-local ~/.zshrc.local, not in the
+# tracked ~/.zshrc.kalle):
 #   BTW_DEFAULT_REPO   Git repo to use when you run btw outside of any git project.
 #   BTW_WORKTREE_BASE  Canonical checkout/path prefix for new sibling worktrees.
 #   BTW_HARNESS        AI harness command for the bottom pane.  Default: claude

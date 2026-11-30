@@ -1,23 +1,16 @@
-export PATH=$PATH:~/Library/Python/3.8/bin
-export KUBECONFIG="$HOME/.kube/k8s-dev.yaml"
+# Machine-specific settings (KUBECONFIG, tool PATHs, secrets, ...) do not belong
+# in this tracked file: put them in ~/.zshrc.local, which is sourced at the end.
 
-# bun completions
-[ -s "/Users/kallelindblom/.bun/_bun" ] && source "/Users/kallelindblom/.bun/_bun"
- 
-# bun
-export BUN_INSTALL="$HOME/.bun"
-export PATH="$BUN_INSTALL/bin:$PATH"
 if command -v direnv >/dev/null 2>&1; then
   eval "$(direnv hook zsh)"
 fi
 export PATH="$HOME/.local/bin:$PATH"
-export TALOSCONFIG="$HOME/.talos/k8s-dev.yaml"
 
 #dotfiles
 alias dotfiles='git --git-dir=$HOME/.dotfiles/ --work-tree=$HOME'
 
 # btw (branch/tmux/worktree helper) — deployment config lives in the machine-local
-# ~/.zshrc, e.g.:
+# ~/.zshrc.local, e.g.:
 #   export BTW_DEFAULT_REPO="$HOME/code/main-project"   # repo used outside any git project
 #   export BTW_HARNESS="claude"                          # bottom-pane AI harness
 #   export BTW_EDITOR="nvim ."                           # top-pane editor
@@ -63,8 +56,8 @@ _btw() {
   fi
 }
 
-if [ "$TERM_PROGRAM" != "Apple_Terminal" ]; then
-  eval "$(oh-my-posh init zsh --config $HOME/.config/ohmyposh/config.toml)"
+if command -v starship >/dev/null 2>&1; then
+  eval "$(starship init zsh)"
 fi
 
 ZINIT_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}/zinit/zinit.git"
@@ -137,3 +130,6 @@ else
   unset _fzf_f
 fi
 eval "$(zoxide init --cmd cd zsh)"
+
+# Machine-local, untracked overrides
+[[ -f "$HOME/.zshrc.local" ]] && source "$HOME/.zshrc.local"

@@ -1,0 +1,55 @@
+"$schema" = 'https://starship.rs/config-schema.json'
+
+# Pure-style two-line prompt:
+#   ~/full/path main* ⇣⇡                     12s
+#   ❯
+add_newline = true
+format = """
+$directory$git_branch$git_commit$git_status
+$character"""
+right_format = '$cmd_duration'
+continuation_prompt = '[❯❯ ](magenta)'
+
+[directory]
+style = 'blue'
+format = '[$path]($style)'
+truncation_length = 100
+truncate_to_repo = false
+read_only = ''
+
+[git_branch]
+style = 'bright-black'
+format = ' [$branch]($style)'
+only_attached = true
+
+[git_commit]
+style = 'bright-black'
+format = ' [@$hash]($style)'
+only_detached = true
+tag_disabled = true
+
+# A single '*' when anything is changed, staged or untracked, then ⇣/⇡ in cyan.
+# The zero-width spaces make each flag non-empty so the (*...) group renders
+# without printing a symbol per kind of change.
+[git_status]
+format = '([*$conflicted$untracked$modified$staged$renamed$deleted](bright-black)) ([$ahead_behind](cyan))'
+conflicted = '​'
+untracked = '​'
+modified = '​'
+staged = '​'
+renamed = '​'
+deleted = '​'
+stashed = ''
+ahead = '⇡'
+behind = '⇣'
+diverged = '⇣⇡'
+up_to_date = ''
+
+[cmd_duration]
+min_time = 5000
+style = 'yellow'
+format = '[$duration]($style)'
+
+[character]
+success_symbol = '[❯](magenta)'
+error_symbol = '[❯](red)'
